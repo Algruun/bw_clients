@@ -2844,6 +2844,14 @@
   "autoPromptTouchId": {
     "message": "Ask for Touch ID on app start"
   },
+  "autoPromptWindowsHello": {
+    "message": "Ask for Windows Hello on app start",
+    "description": "Checkbox label in desktop security settings to automatically prompt for Windows Hello when the app starts"
+  },
+  "autoPromptPolkit": {
+    "message": "Ask for system authentication on app start",
+    "description": "Checkbox label in desktop security settings to automatically prompt for Linux system authentication (Polkit) when the app starts"
+  },
   "lockWithMasterPassOnRestart1": {
     "message": "Lock with master password on restart"
   },

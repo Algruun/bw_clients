@@ -72,15 +72,16 @@
           }
         }
 
-        @if (supportsBiometric() && form.value.biometric && isMac) {
+        @if (supportsBiometric() && form.value.biometric) {
           <bit-form-control class="tw-ms-5">
             <input
               type="checkbox"
               bitCheckbox
               formControlName="autoPromptBiometrics"
               (change)="updateAutoPromptBiometrics()"
+              data-testid="settings-auto-prompt-biometrics-checkbox"
             />
-            <bit-label>{{ "autoPromptTouchId" | i18n }}</bit-label>
+            <bit-label>{{ autoPromptBiometricsText | i18n }}</bit-label>
           </bit-form-control>
         }
       </bit-tab>

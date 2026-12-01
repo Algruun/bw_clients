@@ -850,6 +850,19 @@ export class SettingsDialogComponent implements OnInit {
     }
   }
 
+  protected get autoPromptBiometricsText() {
+    switch (this.platformUtilsService.getDevice()) {
+      case DeviceType.MacOsDesktop:
+        return "autoPromptTouchId";
+      case DeviceType.WindowsDesktop:
+        return "autoPromptWindowsHello";
+      case DeviceType.LinuxDesktop:
+        return "autoPromptPolkit";
+      default:
+        throw new Error("Unsupported platform");
+    }
+  }
+
   private getFormattedAutotypeShortcutText(shortcut: string[]) {
     return shortcut ? formatAutotypeShortcut(shortcut) : null;
   }

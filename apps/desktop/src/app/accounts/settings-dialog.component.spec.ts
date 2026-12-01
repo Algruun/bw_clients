@@ -1641,4 +1641,26 @@ describe("SettingsDialogComponent", () => {
       expect(i18nService.setLocale).toHaveBeenLastCalledWith("fr");
     });
   });
+
+  describe("autoPromptBiometrics", () => {
+    it("returns platform-specific label for macOS, Windows, and Linux", () => {
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.MacOsDesktop);
+      expect((component as any).autoPromptBiometricsText).toBe("autoPromptTouchId");
+
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.WindowsDesktop);
+      expect((component as any).autoPromptBiometricsText).toBe("autoPromptWindowsHello");
+
+      platformUtilsService.getDevice.mockReturnValue(DeviceType.LinuxDesktop);
+      expect((component as any).autoPromptBiometricsText).toBe("autoPromptPolkit");
+    });
+
+    it("saves autoPromptBiometrics setting when toggled", async () => {
+      await component.ngOnInit();
+
+      component["form"].controls.autoPromptBiometrics.setValue(true);
+      await (component as any).updateAutoPromptBiometrics();
+
+      expect(biometricStateService.setPromptAutomatically).toHaveBeenCalledWith(true, mockUserId);
+    });
+  });
 });
