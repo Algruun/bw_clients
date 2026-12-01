@@ -35,6 +35,7 @@ import { CipherType } from "@bitwarden/common/vault/enums";
 import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
 import { DialogService, ToastService } from "@bitwarden/components";
 
+import { HeadlessUnlockService } from "../../key-management/lock/services/headless-unlock.service";
 import { DesktopSettingsService } from "../../platform/services/desktop-settings.service";
 import { ApproveSshRequestComponent } from "../components/approve-ssh-request";
 import { SSH_AGENT_IPC_CHANNELS } from "../models/ipc-channels";
@@ -70,6 +71,7 @@ export class SshAgentService implements OnDestroy {
     private i18nService: I18nService,
     private desktopSettingsService: DesktopSettingsService,
     private accountService: AccountService,
+    private headlessUnlockService: HeadlessUnlockService,
   ) {}
 
   async init() {
@@ -99,59 +101,27 @@ export class SshAgentService implements OnDestroy {
         // and will cancel the previous request if a new one is received.
         //
         // Keys are retained in the agent's keystore across vault lock, so the agent can serve a sign request while the vault is locked without ever firing the list callback.
-        switchMap(([message, status, account]) => {
-          if (status !== AuthenticationStatus.Unlocked || account == null) {
-            ipc.platform.focusWindow();
+        switchMap(([message, status, account]) =>
+          this.ensureVaultUnlocked$(message, status, account, () => {
             this.toastService.showToast({
-              variant: "info",
+              variant: "error",
               title: null,
-              message: this.i18nService.t("sshAgentUnlockRequired"),
+              message: this.i18nService.t("sshAgentUnlockTimeout"),
             });
-            return this.authService.activeAccountStatus$.pipe(
-              filter((status) => status === AuthenticationStatus.Unlocked),
-              // Resolve on the first unlock. Without this, account switching in combination with sign
-              // requests can result in rogue re-prompts for the prior request.
-              take(1),
-              timeout({
-                first: this.SSH_VAULT_UNLOCK_REQUEST_TIMEOUT,
-              }),
-              catchError((error: unknown) => {
-                if (error instanceof TimeoutError) {
-                  this.toastService.showToast({
-                    variant: "error",
-                    title: null,
-                    message: this.i18nService.t("sshAgentUnlockTimeout"),
-                  });
-                  const requestId = message.requestId as number;
-                  // Abort flow by sending a false response.
-                  // Returning an empty observable this will prevent the rest of the flow from executing
-                  return from(ipc.autofill.sshAgent.signRequestResponse(requestId, false)).pipe(
-                    switchMap(() => EMPTY),
-                  );
-                }
-
-                throw error;
-              }),
-              concatMap(async () => {
-                // The active account may have switched with account switching during unlock
-                const updatedAccount = await firstValueFrom(this.accountService.activeAccount$);
-                return [message, updatedAccount.id] as const;
-              }),
-              // A catch-all in case of unexpected errors we don't leave the caller hanging or timeout.
-              catchError((error: unknown) =>
-                from(
-                  this.refuseSignRequest(
-                    message.requestId as number,
-                    "Failed while waiting for the vault to unlock",
-                    error,
-                  ),
-                ).pipe(switchMap(() => EMPTY)),
-              ),
-            );
-          }
-
-          return of([message, account.id]);
-        }),
+            return ipc.autofill.sshAgent.signRequestResponse(message.requestId as number, false);
+          }).pipe(
+            // A catch-all in case of unexpected errors we don't leave the caller hanging or timeout.
+            catchError((error: unknown) =>
+              from(
+                this.refuseSignRequest(
+                  message.requestId as number,
+                  "Failed while waiting for the vault to unlock",
+                  error,
+                ),
+              ).pipe(switchMap(() => EMPTY)),
+            ),
+          ),
+        ),
         concatMap(([message, userId]: [Record<string, unknown>, UserId]) =>
           from(this.cipherService.getAllDecrypted(userId)).pipe(
             map((ciphers) => [message, ciphers] as const),
@@ -230,34 +200,11 @@ export class SshAgentService implements OnDestroy {
       .messages$(new CommandDefinition(SSH_AGENT_IPC_CHANNELS.LIST_KEYS_REQUEST))
       .pipe(
         withLatestFrom(this.authService.activeAccountStatus$, this.accountService.activeAccount$),
-        switchMap(([message, status, account]) => {
-          const requestId = message.requestId as number;
-          if (status !== AuthenticationStatus.Unlocked || account == null) {
-            ipc.platform.focusWindow();
-            this.toastService.showToast({
-              variant: "info",
-              title: null,
-              message: this.i18nService.t("sshAgentUnlockRequired"),
-            });
-            return this.authService.activeAccountStatus$.pipe(
-              filter((s) => s === AuthenticationStatus.Unlocked),
-              timeout({ first: this.SSH_VAULT_UNLOCK_REQUEST_TIMEOUT }),
-              catchError((error: unknown) => {
-                if (error instanceof TimeoutError) {
-                  return from(ipc.autofill.sshAgent.listRequestResponse(requestId, false)).pipe(
-                    switchMap(() => EMPTY),
-                  );
-                }
-                throw error;
-              }),
-              concatMap(async () => {
-                const updatedAccount = await firstValueFrom(this.accountService.activeAccount$);
-                return [message, updatedAccount.id] as const;
-              }),
-            );
-          }
-          return of([message, account.id] as const);
-        }),
+        switchMap(([message, status, account]) =>
+          this.ensureVaultUnlocked$(message, status, account, () =>
+            ipc.autofill.sshAgent.listRequestResponse(message.requestId as number, false),
+          ),
+        ),
         concatMap(([message, userId]: [Record<string, unknown>, UserId]) =>
           from(this.cipherService.getAllDecrypted(userId)).pipe(
             map((ciphers) => [message, ciphers] as const),
@@ -368,6 +315,65 @@ export class SshAgentService implements OnDestroy {
   ngOnDestroy() {
     this.destroy$.next();
     this.destroy$.complete();
+  }
+
+  // Ensures the vault is unlocked before processing an SSH agent request.
+  // Attempts headless unlock first (without opening the desktop window) when locked;
+  // falls back to focusing the desktop window and waiting for manual unlock if unavailable or declined.
+  private ensureVaultUnlocked$(
+    message: Record<string, unknown>,
+    status: AuthenticationStatus,
+    account: { id: UserId } | null,
+    onTimeout: () => Promise<void>,
+  ) {
+    if (status === AuthenticationStatus.Unlocked && account != null) {
+      return of([message, account.id] as const);
+    }
+
+    const unlockAttempt$ =
+      status === AuthenticationStatus.Locked && account != null
+        ? from(this.headlessUnlockService.unlockHeadlessly(account.id))
+        : of(false);
+
+    return unlockAttempt$.pipe(
+      switchMap((unlocked) => {
+        if (unlocked) {
+          return from(firstValueFrom(this.accountService.activeAccount$)).pipe(
+            map((updatedAccount) => [message, (updatedAccount ?? account).id] as const),
+          );
+        }
+
+        ipc.platform.focusWindow();
+        this.toastService.showToast({
+          variant: "info",
+          title: null,
+          message: this.i18nService.t("sshAgentUnlockRequired"),
+        });
+        return this.authService.activeAccountStatus$.pipe(
+          filter((s) => s === AuthenticationStatus.Unlocked),
+          // Resolve on the first unlock. Without this, account switching in combination with sign
+          // requests can result in rogue re-prompts for the prior request.
+          take(1),
+          timeout({
+            first: this.SSH_VAULT_UNLOCK_REQUEST_TIMEOUT,
+          }),
+          catchError((error: unknown) => {
+            if (error instanceof TimeoutError) {
+              // Abort flow by sending a false response.
+              // Returning an empty observable prevents the rest of the flow from executing.
+              return from(onTimeout()).pipe(switchMap(() => EMPTY));
+            }
+
+            throw error;
+          }),
+          concatMap(async () => {
+            // The active account may have switched with account switching during unlock
+            const updatedAccount = await firstValueFrom(this.accountService.activeAccount$);
+            return [message, updatedAccount.id] as const;
+          }),
+        );
+      }),
+    );
   }
 
   // Starts the agent server unless it is already running.

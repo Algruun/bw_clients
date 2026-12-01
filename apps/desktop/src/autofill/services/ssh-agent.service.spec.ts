@@ -1,3 +1,4 @@
+import { mock, MockProxy } from "jest-mock-extended";
 import { BehaviorSubject, EMPTY, Subject, of } from "rxjs";
 
 import { AuthenticationStatus } from "@bitwarden/common/auth/enums/authentication-status";
@@ -5,6 +6,7 @@ import { UserId } from "@bitwarden/common/types/guid";
 import { CipherType } from "@bitwarden/common/vault/enums";
 import { CipherView } from "@bitwarden/common/vault/models/view/cipher.view";
 
+import { HeadlessUnlockService } from "../../key-management/lock/services/headless-unlock.service";
 import { SSH_AGENT_IPC_CHANNELS } from "../models/ipc-channels";
 import { SshAgentPromptType } from "../models/ssh-agent-setting";
 
@@ -115,6 +117,7 @@ describe("SshAgentService", () => {
       mockI18nService as any,
       mockDesktopSettingsService as any,
       mockAccountService as any,
+      { unlockHeadlessly: jest.fn().mockResolvedValue(false) } as any,
     );
 
     await service.init();
@@ -586,6 +589,7 @@ describe("SshAgentService – sign request authorization", () => {
         sshAgentPromptBehavior$: promptBehaviorSubject.asObservable(),
       } as any,
       { activeAccount$: accountSubject.asObservable() } as any,
+      { unlockHeadlessly: jest.fn().mockResolvedValue(false) } as any,
     );
 
     await service.init();
@@ -1021,6 +1025,7 @@ describe("SshAgentService – list keys request", () => {
         sshAgentPromptBehavior$: of(SshAgentPromptType.Always),
       } as any,
       { activeAccount$: accountSubject.asObservable() } as any,
+      { unlockHeadlessly: jest.fn().mockResolvedValue(false) } as any,
     );
 
     await service.init();
@@ -1091,6 +1096,10 @@ describe("SshAgentService – list keys request", () => {
       (service as any).SSH_VAULT_UNLOCK_REQUEST_TIMEOUT = 50;
 
       sendListRequest();
+
+      // Let the headless unlock attempt promise settle before advancing timers so the fallback
+      // timeout subscription is active.
+      await Promise.resolve();
 
       // Advance past the 50ms timeout so RxJS fires the TimeoutError synchronously.
       jest.advanceTimersByTime(100);
@@ -1173,6 +1182,7 @@ describe("SshAgentService – concurrent sign requests", () => {
         sshAgentPromptBehavior$: of(SshAgentPromptType.Never),
       } as any,
       { activeAccount$: of({ id: "user-1" as UserId }) } as any,
+      { unlockHeadlessly: jest.fn().mockResolvedValue(false) } as any,
     );
 
     await service.init();
@@ -1279,6 +1289,7 @@ describe("SshAgentService – concurrent list keys requests", () => {
         sshAgentPromptBehavior$: of(SshAgentPromptType.Always),
       } as any,
       { activeAccount$: of({ id: "user-1" as UserId }) } as any,
+      { unlockHeadlessly: jest.fn().mockResolvedValue(false) } as any,
     );
 
     await service.init();
@@ -1309,5 +1320,134 @@ describe("SshAgentService – concurrent list keys requests", () => {
 
     expect(mockListRequestResponse).toHaveBeenCalledWith(1, true);
     expect(mockListRequestResponse).toHaveBeenCalledWith(2, true);
+  });
+});
+
+describe("SshAgentService — headless unlock", () => {
+  const USER_ID = "user-1" as UserId;
+  const CIPHER_ID = "cipher-1";
+  const REQUEST_ID = 7;
+
+  let service: SshAgentService;
+  let signRequestSubject: Subject<Record<string, unknown>>;
+  let listKeysRequestSubject: Subject<Record<string, unknown>>;
+  let authStatusSubject: BehaviorSubject<AuthenticationStatus>;
+  let mockFocusWindow: jest.Mock;
+  let mockShowToast: jest.Mock;
+  let mockSignRequestResponse: jest.Mock;
+  let mockListRequestResponse: jest.Mock;
+  let mockReplace: jest.Mock;
+  let headlessUnlockService: MockProxy<HeadlessUnlockService>;
+
+  beforeEach(async () => {
+    signRequestSubject = new Subject();
+    listKeysRequestSubject = new Subject();
+    authStatusSubject = new BehaviorSubject<AuthenticationStatus>(AuthenticationStatus.Locked);
+    mockFocusWindow = jest.fn();
+    mockShowToast = jest.fn();
+    mockSignRequestResponse = jest.fn().mockResolvedValue(undefined);
+    mockListRequestResponse = jest.fn().mockResolvedValue(undefined);
+    mockReplace = jest.fn().mockResolvedValue(undefined);
+    headlessUnlockService = mock<HeadlessUnlockService>();
+    headlessUnlockService.unlockHeadlessly.mockResolvedValue(true);
+
+    (global as any).ipc = {
+      autofill: {
+        sshAgent: {
+          isLoaded: jest.fn().mockResolvedValue(false),
+          init: jest.fn().mockResolvedValue(undefined),
+          replace: mockReplace,
+          stop: jest.fn().mockResolvedValue(undefined),
+          signRequestResponse: mockSignRequestResponse,
+          listRequestResponse: mockListRequestResponse,
+        },
+      },
+      platform: { focusWindow: mockFocusWindow },
+    };
+
+    service = new SshAgentService(
+      {
+        cipherViews$: jest.fn().mockReturnValue(of([])),
+        getAllDecrypted: jest.fn().mockResolvedValue([makeSshCipher(CIPHER_ID, "Test Key", "pem")]),
+      } as any,
+      { info: jest.fn(), error: jest.fn(), debug: jest.fn() } as any,
+      { open: jest.fn() } as any,
+      {
+        messages$: jest.fn().mockImplementation((def: { command: string }) => {
+          if (def.command === SSH_AGENT_IPC_CHANNELS.SIGN_REQUEST) {
+            return signRequestSubject.asObservable();
+          }
+          if (def.command === SSH_AGENT_IPC_CHANNELS.LIST_KEYS_REQUEST) {
+            return listKeysRequestSubject.asObservable();
+          }
+          return EMPTY;
+        }),
+      } as any,
+      {
+        activeAccountStatus$: authStatusSubject.asObservable(),
+        authStatusFor$: jest.fn().mockReturnValue(authStatusSubject.asObservable()),
+      } as any,
+      { showToast: mockShowToast } as any,
+      { t: jest.fn().mockReturnValue("") } as any,
+      {
+        sshAgentEnabled$: of(true),
+        sshAgentPromptBehavior$: of(SshAgentPromptType.Never),
+      } as any,
+      { activeAccount$: of({ id: USER_ID }) } as any,
+      headlessUnlockService,
+    );
+
+    await service.init();
+  });
+
+  afterEach(() => {
+    service.ngOnDestroy();
+    jest.clearAllMocks();
+  });
+
+  it("unlocks headlessly for sign requests without opening the desktop app", async () => {
+    signRequestSubject.next({
+      cipherId: CIPHER_ID,
+      requestId: REQUEST_ID,
+      processName: "ssh",
+      namespace: "",
+      isAgentForwarding: false,
+    });
+    await flush();
+
+    expect(headlessUnlockService.unlockHeadlessly).toHaveBeenCalledWith(USER_ID);
+    expect(mockFocusWindow).not.toHaveBeenCalled();
+    expect(mockShowToast).not.toHaveBeenCalled();
+    expect(mockSignRequestResponse).toHaveBeenCalledWith(REQUEST_ID, true);
+  });
+
+  it("falls back to focusing the desktop app when headless unlock fails for sign requests", async () => {
+    headlessUnlockService.unlockHeadlessly.mockResolvedValue(false);
+
+    signRequestSubject.next({
+      cipherId: CIPHER_ID,
+      requestId: REQUEST_ID,
+      processName: "ssh",
+      namespace: "",
+      isAgentForwarding: false,
+    });
+    await flush();
+
+    expect(headlessUnlockService.unlockHeadlessly).toHaveBeenCalledWith(USER_ID);
+    expect(mockFocusWindow).toHaveBeenCalled();
+    expect(mockShowToast).toHaveBeenCalledWith(expect.objectContaining({ variant: "info" }));
+  });
+
+  it("unlocks headlessly for list keys requests without opening the desktop app", async () => {
+    listKeysRequestSubject.next({ requestId: REQUEST_ID });
+    await flush();
+
+    expect(headlessUnlockService.unlockHeadlessly).toHaveBeenCalledWith(USER_ID);
+    expect(mockFocusWindow).not.toHaveBeenCalled();
+    expect(mockShowToast).not.toHaveBeenCalled();
+    expect(mockReplace).toHaveBeenCalledWith([
+      { name: "Test Key", privateKey: "pem", cipherId: CIPHER_ID },
+    ]);
+    expect(mockListRequestResponse).toHaveBeenCalledWith(REQUEST_ID, true);
   });
 });
